@@ -1,0 +1,1134 @@
+schema_version: 1
+id: vcfa
+version: 1.1.0
+name: VCF Automation
+icon: VC
+description: Inventaire VCF Automation par refresh token OAuth.
+package_api: 2
+requires:
+  oap: "1.1.0"
+  capabilities:
+    - instances.defaults
+    - instances.after_save
+    - collect.variants
+    - collect.detail
+    - collect.parent
+    - collect.parent_delta
+    - collect.pagination.page_size
+    - collect.pagination.top_skip
+    - collect.update.ordered
+    - collect.update.time_windows
+supports_custom_imports: true
+connection_test: after_save
+instance_defaults: true
+
+instance_fields:
+  - name: server
+    label: URL du serveur
+    type: text
+    hint: Adresse HTTPS de VCFA, sans chemin API. En mode mock, le serveur est renseigné automatiquement.
+  - name: organization
+    label: Organisation
+    type: text
+    hint: Nom de l'organisation utilisé dans /oauth/tenant/{organisation}/token. En mode mock, sa valeur est préremplie.
+  - name: refresh_token
+    label: Refresh token
+    type: password
+    hint: Token échangé contre un jeton d'accès. Il est chiffré et jamais affiché ; en mode mock, OAP-LEDGER le fournit automatiquement.
+  - name: reminder_days
+    label: Rappel après (jours)
+    type: number
+    hint: De 1 à 365 jours, 90 par défaut, depuis la saisie ou le remplacement du token. Le décompte est propre à cette instance, pas une expiration garantie.
+
+# Les paramètres de pagination sont fournis par OAP-LEDGER lors de chaque GET.
+default_imports:
+  - id: deployment
+    name: Déploiements
+    state: active
+    <<: &get_page {method: GET, items_path: content, id_field: id, pagination: page_size}
+    path: /deployment/api/deployments?expand=resources&expand=project&expand=blueprint&expand=lastRequest&expand=inprogressRequests
+    schedule: "0 0 * * *"
+    object_type: deployment
+    version_field: lastUpdatedAt
+    variants:
+      - {name: active, query: {}, deleted: false}
+      - {name: deleted, query: {deleted: 'true'}, deleted: true}
+    update:
+      <<: &update_limits
+        qualification: mock_only
+        max_window_seconds: 3600
+        overlap_seconds: 3600
+        settle_seconds: 0
+        max_gap_seconds: 604800
+        max_requests: 1000
+        max_run_seconds: 120
+        max_objects: 50000
+      strategy: time_windows
+      created: {source_field: createdAt, query_parameter: createdAt}
+      modified: {source_field: lastUpdatedAt, query_parameter: lastUpdatedAt}
+      dependents: [resource, request]
+    post_process: [vcfa_mark_deleted_resources]
+  - id: resource
+    name: Ressources
+    state: active
+    <<: *get_page
+    path: /deployment/api/resources?expand=project&expand=deployment&expand=currentRequest&expand=inprogressRequests
+    schedule: "1 0 * * *"
+    object_type: resource
+    version_field: createdAt
+    verify_first_page: true
+    update:
+      <<: *update_limits
+      strategy: ordered
+      date: {source_field: createdAt, query_parameter: sort}
+    post_process: [vcfa_mark_deleted_resources]
+  # Diagnostic sans stockage : cette définition reste hors de la collecte.
+  - id: missing_resource
+    name: Ressources manquantes
+    state: active
+    <<: &get_content {method: GET, items_path: content, id_field: id}
+    path: /deployment/api/resources?syncStatus=MISSING
+    schedule: "2 0 * * *"
+  - id: project
+    name: Projets
+    state: suspended
+    <<: &get_iaas {method: GET, items_path: content, id_field: id, pagination: top_skip, count_parameter: false}
+    path: /iaas/api/projects
+    schedule: "3 0 * * *"
+    object_type: project
+  - id: tag
+    name: Tags
+    state: suspended
+    <<: *get_iaas
+    path: /iaas/api/tags
+    schedule: "4 0 * * *"
+    object_type: tag
+  - id: blueprint
+    name: Blueprints
+    state: excluded
+    <<: *get_page
+    path: /blueprint/api/blueprints
+    schedule: "5 0 * * *"
+    object_type: blueprint
+    version_field: updatedAt
+    update:
+      <<: *update_limits
+      strategy: ordered
+      date: {source_field: updatedAt, query_parameter: sort}
+    detail: {path: '/blueprint/api/blueprints/{id}'}
+  - id: catalog_item
+    name: Éléments du catalogue
+    state: excluded
+    <<: *get_page
+    path: /catalog/api/items
+    schedule: "6 0 * * *"
+    object_type: catalog_item
+    version_field: lastUpdatedAt
+    update:
+      <<: *update_limits
+      strategy: ordered
+      date: {source_field: lastUpdatedAt, query_parameter: sort}
+    detail: {path: '/catalog/api/items/{id}'}
+  - id: request
+    name: Requests
+    state: active
+    <<: *get_page
+    path: /deployment/api/deployments/{parent_id}/requests
+    schedule: "7 0 * * *"
+    object_type: request
+    version_field: updatedAt
+    parent_delta: true
+    parent:
+      path: /deployment/api/deployments
+      items_path: content
+      id_field: id
+      pagination: page_size
+      field: deploymentId
+      variants: [{name: active, query: {}}, {name: deleted, query: {deleted: 'true'}}]
+  - id: workflow
+    name: Workflows
+    state: active
+    <<: &get_vro_attributes {method: GET, items_path: link, id_field: id, pagination: none, require_total: true, pre_process: [vcfa_vro_attributes]}
+    path: /vco/api/workflows
+    schedule: "8 0 * * *"
+    object_type: workflow
+    detail: {path: '/vco/api/workflows/{id}/content'}
+
+  # Collectes réparties sur l’heure.
+  - id: catalog_source
+    name: Sources du catalogue
+    state: excluded
+    <<: &get_top_skip {method: GET, items_path: content, id_field: id, pagination: top_skip}
+    path: /catalog/api/admin/sources
+    schedule: "9 0 * * *"
+    object_type: catalog_source
+  - id: entitlement
+    name: Partages du catalogue
+    state: excluded
+    method: GET
+    path: /catalog/api/admin/entitlements?projectId={parent_id}
+    schedule: "10 0 * * *"
+    items_path: ''
+    id_field: id
+    object_type: entitlement
+    parent:
+      path: /iaas/api/projects
+      items_path: content
+      id_field: id
+      pagination: top_skip
+      count_parameter: false
+      field: projectId
+  - id: property_group
+    name: Groupes de propriétés
+    state: excluded
+    <<: *get_top_skip
+    path: /properties/api/property-groups?apiVersion=2019-09-12
+    schedule: "11 0 * * *"
+    object_type: property_group
+  - id: blueprint_resource_type
+    name: Types de ressources Blueprint
+    state: excluded
+    <<: *get_top_skip
+    path: /blueprint/api/resource-types?apiVersion=2019-09-12
+    schedule: "12 0 * * *"
+    object_type: blueprint_resource_type
+  - id: terraform_version
+    name: Versions Terraform
+    state: excluded
+    <<: *get_top_skip
+    path: /blueprint/api/blueprint-integrations/terraform/versions?apiVersion=2019-09-12
+    schedule: "13 0 * * *"
+    object_type: terraform_version
+  - id: blueprint_request
+    name: Requêtes de blueprint
+    state: suspended
+    <<: *get_page
+    path: /blueprint/api/blueprint-requests?apiVersion=2019-09-12&sort=createdAt,desc
+    schedule: "14 0 * * *"
+    object_type: blueprint_request
+  - id: deployment_resource_type
+    name: Types de ressources de déploiement
+    state: active
+    <<: *get_top_skip
+    path: /deployment/api/resource-types
+    schedule: "15 0 * * *"
+    object_type: deployment_resource_type
+  - id: policy
+    name: Politiques
+    state: suspended
+    <<: *get_page
+    path: /policy/api/policies?computeStats=true
+    schedule: "16 0 * * *"
+    object_type: policy
+    detail: {path: '/policy/api/policies/{id}'}
+  - id: subscription
+    name: Abonnements
+    state: suspended
+    <<: *get_top_skip
+    path: /event-broker/api/subscriptions
+    schedule: "17 0 * * *"
+    object_type: subscription
+  - id: event_topic
+    name: Topics d’événements
+    state: excluded
+    <<: *get_top_skip
+    path: /event-broker/api/topics
+    schedule: "18 0 * * *"
+    object_type: event_topic
+  - id: custom_resource_type
+    name: Types de ressources personnalisés
+    state: excluded
+    <<: *get_page
+    path: /form-service/api/custom/resource-types
+    schedule: "19 0 * * *"
+    object_type: custom_resource_type
+  - id: custom_resource_action
+    name: Actions personnalisées
+    state: excluded
+    <<: *get_page
+    path: /form-service/api/custom/resource-actions
+    schedule: "20 0 * * *"
+    object_type: custom_resource_action
+  - id: vro_action
+    name: Actions vRO
+    state: active
+    <<: *get_vro_attributes
+    path: /vco/api/actions
+    schedule: "21 0 * * *"
+    object_type: vro_action
+    detail: {path: '/vco/api/actions/{id}'}
+  - id: vro_category
+    name: Catégories vRO
+    state: active
+    <<: *get_vro_attributes
+    path: /vco/api/categories
+    schedule: "22 0 * * *"
+    object_type: vro_category
+    detail: {path: '/vco/api/categories/{id}'}
+  - id: vro_configuration
+    name: Éléments de configuration vRO
+    state: active
+    <<: *get_vro_attributes
+    path: /vco/api/configurations
+    schedule: "23 0 * * *"
+    object_type: vro_configuration
+    detail: {path: '/vco/api/configurations/{id}'}
+  - id: workflow_execution
+    name: Exécutions de workflows
+    state: active
+    <<: *get_vro_attributes
+    path: /vco/api/catalog/System/WorkflowToken?sortOrders=-startDate
+    schedule: "24 0 * * *"
+    object_type: workflow_execution
+  - id: event_log
+    name: Journaux d’événements IaaS
+    state: suspended
+    <<: *get_iaas
+    path: /iaas/api/event-logs?apiVersion=2021-07-15
+    schedule: "25 0 * * *"
+    object_type: event_log
+  - id: request_tracker
+    name: Suivi des requêtes IaaS
+    state: suspended
+    <<: *get_content
+    path: /iaas/api/request-tracker?apiVersion=2021-07-15
+    schedule: "26 0 * * *"
+    object_type: request_tracker
+  - id: cloud_account
+    name: Comptes cloud
+    state: suspended
+    <<: *get_iaas
+    path: /iaas/api/cloud-accounts
+    schedule: "27 0 * * *"
+    object_type: cloud_account
+  - id: region
+    name: Régions
+    state: suspended
+    <<: *get_iaas
+    path: /iaas/api/regions
+    schedule: "28 0 * * *"
+    object_type: region
+  - id: zone
+    name: Zones
+    state: suspended
+    <<: *get_iaas
+    path: /iaas/api/zones
+    schedule: "29 0 * * *"
+    object_type: zone
+  - id: integration
+    name: Intégrations
+    state: suspended
+    <<: *get_iaas
+    path: /iaas/api/integrations?apiVersion=2021-07-15
+    schedule: "30 0 * * *"
+    object_type: integration
+  - id: image_profile
+    name: Profils d’image
+    state: suspended
+    <<: *get_iaas
+    path: /iaas/api/image-profiles
+    schedule: "31 0 * * *"
+    object_type: image_profile
+  - id: network_profile
+    name: Profils réseau
+    state: suspended
+    <<: *get_iaas
+    path: /iaas/api/network-profiles
+    schedule: "32 0 * * *"
+    object_type: network_profile
+  - id: storage_profile
+    name: Profils de stockage
+    state: suspended
+    <<: *get_iaas
+    path: /iaas/api/storage-profiles
+    schedule: "33 0 * * *"
+    object_type: storage_profile
+  - id: flavor_profile
+    name: Profils de gabarit
+    state: suspended
+    <<: *get_iaas
+    path: /iaas/api/flavor-profiles
+    schedule: "34 0 * * *"
+    object_type: flavor_profile
+  - id: network_ip_range
+    name: Plages d’adresses IP
+    state: suspended
+    <<: *get_iaas
+    path: /iaas/api/network-ip-ranges
+    schedule: "35 0 * * *"
+    object_type: network_ip_range
+    detail: {path: '/iaas/api/network-ip-ranges/{id}?apiVersion=2021-07-15'}
+  - id: network_domain
+    name: Domaines réseau
+    state: suspended
+    <<: *get_iaas
+    path: /iaas/api/network-domains
+    schedule: "36 0 * * *"
+    object_type: network_domain
+  - id: network
+    name: Réseaux
+    state: suspended
+    <<: *get_iaas
+    path: /iaas/api/networks?apiVersion=2021-07-15
+    schedule: "37 0 * * *"
+    object_type: network
+  - id: security_group
+    name: Groupes de sécurité
+    state: suspended
+    <<: *get_iaas
+    path: /iaas/api/security-groups
+    schedule: "38 0 * * *"
+    object_type: security_group
+  - id: naming
+    name: Règles de nommage
+    state: suspended
+    method: GET
+    path: /iaas/api/naming?apiVersion=2021-07-15
+    schedule: "39 0 * * *"
+    items_path: content
+    id_field: id
+    object_type: naming
+    pagination: none
+  - id: vro_package
+    name: Packages vRO
+    state: active
+    <<: &get_vro_href {method: GET, items_path: link, id_field: id, pagination: none, require_total: true, pre_process: [vcfa_vro_href_id]}
+    path: /vco/api/packages
+    schedule: "40 0 * * *"
+    object_type: vro_package
+    detail: {path: '/vco/api/packages/{id}', id_field: name}
+  - id: vro_resource
+    name: Ressources vRO
+    state: active
+    <<: *get_vro_href
+    path: /vco/api/resources
+    schedule: "41 0 * * *"
+    object_type: vro_resource
+    detail: {path: '/vco/api/resources/{id}', accept: application/vnd.o11n.resource.metadata+json}
+  - id: vro_task
+    name: Tâches planifiées vRO
+    state: active
+    method: GET
+    path: /vco/api/tasks
+    schedule: "42 0 * * *"
+    items_path: relations.link
+    id_field: id
+    object_type: vro_task
+    pagination: none
+    pre_process: [vcfa_vro_href_id]
+    detail: {path: '/vco/api/tasks/{id}'}
+  - id: workflow_statistic
+    name: Statistiques d’exécution des workflows
+    state: active
+    method: GET
+    path: /vco/api/mgmt/statistics/workflow-execution?sort=totalTime&limit=100000
+    schedule: "43 0 * * *"
+    items_path: statistics
+    id_field: r.id
+    object_type: workflow_statistic
+    pagination: none
+  - id: catalog_form_workflow
+    name: Formulaires des workflows du catalogue
+    state: excluded
+    method: GET
+    path: /form-service/api/forms/{parent.formId}?formFormat=JSON
+    schedule: "44 0 * * *"
+    items_path: ''
+    id_field: id
+    object_type: catalog_form
+    pagination: none
+    parent:
+      path: /catalog/api/items
+      items_path: content
+      id_field: id
+      pagination: page_size
+      where: {type.id: com.vmw.vro.workflow}
+      detail: {path: '/catalog/api/items/{id}'}
+      link_field: catalogItemId
+      child_document: true
+      skip_missing_child: true
+  - id: catalog_form_blueprint
+    name: Formulaires des modèles du catalogue
+    state: excluded
+    method: GET
+    path: /form-service/api/forms/fetchBySourceAndType?sourceType=com.vmw.blueprint&sourceId={parent_id}&formType=requestForm&formFormat=JSON
+    schedule: "45 0 * * *"
+    items_path: ''
+    id_field: id
+    object_type: catalog_form
+    pagination: none
+    parent:
+      path: /catalog/api/items
+      items_path: content
+      id_field: id
+      pagination: page_size
+      field: sourceId
+      where: {type.id: com.vmw.blueprint}
+      link_field: catalogItemId
+      child_document: true
+      skip_missing_child: true
+
+# Les champs partagés portent une ancre lors de leur première déclaration.
+object_types:
+  - id: deployment
+    name: Déploiements
+    fields:
+      - &field_name {name: name, type: string, label: Nom}
+      - &field_orgId {name: orgId, type: string, label: Organisation}
+      - &field_status {name: status, type: string, label: Statut}
+      - &field_createdAt {name: createdAt, type: datetime, label: Créé le}
+      - &field_lastUpdatedAt {name: lastUpdatedAt, type: datetime, label: Modifié le}
+      - {name: leaseExpireAt, type: datetime, label: Expiration}
+      - {name: deletedAt, type: datetime, label: Supprimé le, source: lastRequest.updatedAt, when: {lastRequest.actionId: Deployment.Delete, lastRequest.status: SUCCESSFUL}}
+      - {name: project, type: object, label: Projet}
+      - {name: blueprint, type: object, label: Blueprint}
+      - &field_resources {name: resources, type: array, label: Ressources}
+    filters: [status]
+    created_field: createdAt
+    updated_field: lastUpdatedAt
+    deleted_field: deletedAt
+    relations:
+      - {name: resources, object_type: resource, field: deployment.id}
+      - {name: requests, object_type: request, field: deploymentId}
+      - {name: blueprint_requests, object_type: blueprint_request, field: deploymentId}
+      - {name: request_trackers, object_type: request_tracker, field: deploymentId}
+
+  - id: resource
+    name: Ressources
+    fields:
+      - *field_name
+      - *field_orgId
+      - &field_type {name: type, type: string, label: Type}
+      - {name: syncStatus, type: string, label: Statut de synchronisation}
+      - *field_createdAt
+      - {name: project, type: object, label: Projet}
+      - {name: deployment, type: object, label: Déploiement}
+      - &field_properties {name: properties, type: object, label: Propriétés}
+    filters: [type, syncStatus]
+    created_field: createdAt
+    required_fields: [deployment.id]
+
+  - id: project
+    name: Projets
+    fields:
+      - *field_name
+      - &field_description {name: description, type: string, label: Description}
+      - *field_orgId
+      - {name: administrators, type: array, label: Administrateurs}
+      - {name: members, type: array, label: Membres}
+      - {name: viewers, type: array, label: Lecteurs}
+      - {name: supervisors, type: array, label: Superviseurs}
+      - {name: zones, type: array, label: Zones}
+      - {name: constraints, type: object, label: Contraintes}
+      - {name: placementPolicy, type: string, label: Politique de placement}
+      - {name: sharedResources, type: boolean, label: Ressources partagées}
+      - {name: operationTimeout, type: number, label: Délai d’opération}
+      - &field_customProperties {name: customProperties, type: object, label: Propriétés}
+    relations:
+      - {name: deployments, object_type: deployment, field: project.id}
+      - {name: blueprints, object_type: blueprint, field: projectId}
+      - {name: entitlements, object_type: entitlement, field: projectId}
+      - {name: catalog_sources, object_type: catalog_source, field: projectId}
+      - {name: property_groups, object_type: property_group, field: projectId}
+      - {name: policies, object_type: policy, field: projectId}
+      - {name: blueprint_requests, object_type: blueprint_request, field: projectId}
+
+  - id: tag
+    name: Tags
+    fields:
+      - {name: key, type: string, label: Clé}
+      - {name: value, type: string, label: Valeur}
+    filters: [key]
+
+  - id: blueprint
+    name: Blueprints
+    fields:
+      - *field_name
+      - *field_description
+      - &field_projectId {name: projectId, type: string, label: Projet}
+      - *field_status
+      - {name: content, type: string, label: Contenu YAML}
+      - *field_createdAt
+      - &field_updatedAt {name: updatedAt, type: datetime, label: Modifié le}
+    filters: [status]
+    created_field: createdAt
+    updated_field: updatedAt
+    relations:
+      - {name: deployments, object_type: deployment, field: blueprint.id}
+      - {name: blueprint_requests, object_type: blueprint_request, field: blueprintId}
+
+  - id: catalog_item
+    name: Éléments du catalogue
+    fields:
+      - *field_name
+      - *field_description
+      - {name: type, type: object, label: Type}
+      - {name: externalId, type: string, label: Identifiant source}
+      - {name: formId, type: string, label: Formulaire}
+      - &field_schema {name: schema, type: object, label: Schéma}
+      - {name: projectIds, type: array, label: Projets}
+      - *field_createdAt
+      - *field_lastUpdatedAt
+    created_field: createdAt
+    updated_field: lastUpdatedAt
+    relations:
+      - {name: entitlements, object_type: entitlement, field: definition.id}
+      - {name: forms, object_type: catalog_form, field: catalogItemId}
+
+  - id: request
+    name: Requests
+    fields:
+      - *field_name
+      - {name: deploymentId, type: string, label: Déploiement}
+      - {name: actionId, type: string, label: Action}
+      - *field_status
+      - {name: details, type: string, label: Détails}
+      - {name: inputs, type: object, label: Entrées}
+      - {name: resourceIds, type: array, label: Ressources}
+      - *field_createdAt
+      - *field_updatedAt
+    filters: [status, actionId]
+    created_field: createdAt
+    updated_field: updatedAt
+    required_fields: [deploymentId]
+
+  - id: workflow
+    name: Workflows
+    fields:
+      - *field_name
+      - *field_description
+      - &field_version {name: version, type: string, label: Version}
+      - {name: input, type: object, label: Entrées}
+      - {name: output, type: object, label: Sorties}
+      - {name: attrib, type: array, label: Attributs}
+    relations:
+      - {name: executions, object_type: workflow_execution, field: workflowId}
+      - {name: subscriptions, object_type: subscription, field: runnableId}
+      - {name: custom_actions, object_type: custom_resource_action, field: runnableItem.id}
+      - {name: scheduled_tasks, object_type: vro_task, field: workflow.id}
+      - {name: catalog_forms, object_type: catalog_form, field: providerRef}
+
+  - id: catalog_source
+    name: Sources du catalogue
+    fields:
+      - *field_name
+      - *field_description
+      - {name: typeId, type: string, label: Type}
+      - *field_projectId
+      - {name: global, type: boolean, label: Globale}
+      - {name: itemsFound, type: number, label: Éléments trouvés}
+      - {name: itemsImported, type: number, label: Éléments importés}
+      - {name: lastImportCompletedAt, type: datetime, label: Dernier import}
+      - {name: lastImportErrors, type: array, label: Erreurs du dernier import}
+      - {name: config, type: object, label: Configuration}
+      - *field_createdAt
+      - *field_lastUpdatedAt
+    filters: [typeId]
+    created_field: createdAt
+    updated_field: lastUpdatedAt
+    relations:
+      - {name: entitlements, object_type: entitlement, field: definition.id}
+
+  - id: entitlement
+    name: Partages du catalogue
+    fields:
+      - *field_projectId
+      - {name: contentName, type: string, label: Contenu partagé, source: definition.name}
+      - {name: contentType, type: string, label: Type de contenu, source: definition.type}
+      - {name: sourceType, type: string, label: Type de source, source: definition.sourceType}
+      - {name: definition, type: object, label: Définition}
+      - {name: migrated, type: boolean, label: Migré}
+    filters: [contentType, sourceType]
+
+  - id: property_group
+    name: Groupes de propriétés
+    fields:
+      - *field_name
+      - &field_displayName {name: displayName, type: string, label: Libellé}
+      - *field_description
+      - *field_type
+      - *field_projectId
+      - {name: projectName, type: string, label: Nom du projet}
+      - *field_properties
+      - *field_createdAt
+      - *field_updatedAt
+    filters: [type]
+    created_field: createdAt
+    updated_field: updatedAt
+
+  - id: blueprint_resource_type
+    name: Types de ressources Blueprint
+    fields:
+      - *field_name
+      - *field_displayName
+      - *field_description
+      - {name: providerId, type: string, label: Fournisseur}
+      - {name: providerName, type: string, label: Nom du fournisseur}
+      - {name: providerVersion, type: string, label: Version du fournisseur}
+      - {name: endpointType, type: string, label: Type de point de terminaison}
+      - {name: composable, type: boolean, label: Composable}
+      - *field_schema
+      - {name: operations, type: object, label: Opérations}
+    filters: [providerId]
+
+  - id: terraform_version
+    name: Versions Terraform
+    fields:
+      - *field_version
+      - {name: url, type: string, label: URL}
+      - {name: sha256Checksum, type: string, label: Empreinte SHA-256}
+      - {name: enabled, type: boolean, label: Activée}
+      - *field_createdAt
+      - *field_updatedAt
+    created_field: createdAt
+    updated_field: updatedAt
+
+  - id: blueprint_request
+    name: Requêtes de blueprint
+    fields:
+      - {name: deploymentName, type: string, label: Déploiement}
+      - {name: reason, type: string, label: Motif}
+      - *field_status
+      - {name: failureMessage, type: string, label: Message d’échec}
+      - {name: blueprintId, type: string, label: Blueprint}
+      - {name: blueprintVersion, type: string, label: Version du blueprint}
+      - *field_projectId
+      - {name: projectName, type: string, label: Nom du projet}
+      - {name: deploymentId, type: string, label: Identifiant du déploiement}
+      - {name: simulate, type: boolean, label: Simulation}
+      - {name: plan, type: boolean, label: Plan}
+      - {name: destroy, type: boolean, label: Destruction}
+      - {name: inputs, type: object, label: Entrées}
+      - {name: validationMessages, type: array, label: Messages de validation}
+      - *field_createdAt
+      - *field_updatedAt
+    filters: [status, reason]
+    created_field: createdAt
+    updated_field: updatedAt
+
+  - id: deployment_resource_type
+    name: Types de ressources de déploiement
+    fields:
+      - *field_name
+      - *field_displayName
+      - *field_description
+      - {name: providerId, type: string, label: Fournisseur}
+      - {name: composable, type: boolean, label: Composable}
+      - *field_schema
+      - *field_createdAt
+      - *field_updatedAt
+    filters: [providerId]
+    created_field: createdAt
+    updated_field: updatedAt
+
+  - id: policy
+    name: Politiques
+    fields:
+      - *field_name
+      - *field_description
+      - {name: typeId, type: string, label: Type}
+      - {name: enforcementType, type: string, label: Application}
+      - *field_projectId
+      - {name: scopeCriteria, type: object, label: Portée}
+      - {name: criteria, type: object, label: Critères}
+      - {name: definition, type: object, label: Définition}
+      - {name: statistics, type: object, label: Statistiques}
+      - *field_createdAt
+      - *field_lastUpdatedAt
+    filters: [typeId, enforcementType]
+    created_field: createdAt
+    updated_field: lastUpdatedAt
+
+  - id: subscription
+    name: Abonnements
+    fields:
+      - *field_name
+      - *field_description
+      - *field_type
+      - {name: eventTopicId, type: string, label: Topic}
+      - {name: runnableType, type: string, label: Type d’exécutable}
+      - {name: runnableId, type: string, label: Exécutable}
+      - {name: blocking, type: boolean, label: Bloquant}
+      - {name: disabled, type: boolean, label: Désactivé}
+      - {name: system, type: boolean, label: Système}
+      - {name: priority, type: number, label: Priorité}
+      - {name: timeout, type: number, label: Délai}
+      - {name: criteria, type: string, label: Condition}
+      - {name: constraints, type: object, label: Contraintes}
+    filters: [type, runnableType, eventTopicId]
+
+  - id: event_topic
+    name: Topics d’événements
+    fields:
+      - *field_name
+      - *field_description
+      - *field_type
+      - {name: serviceTypeId, type: string, label: Service}
+      - {name: blockable, type: boolean, label: Bloquable}
+      - *field_schema
+    filters: [type, serviceTypeId]
+    relations:
+      - {name: subscriptions, object_type: subscription, field: eventTopicId}
+
+  - id: custom_resource_type
+    name: Types de ressources personnalisés
+    fields:
+      - *field_displayName
+      - *field_description
+      - {name: resourceType, type: string, label: Type de ressource}
+      - {name: externalType, type: string, label: Type externe}
+      - *field_status
+      - *field_projectId
+      - {name: mainActions, type: object, label: Actions principales}
+      - *field_properties
+    filters: [status]
+
+  - id: custom_resource_action
+    name: Actions personnalisées
+    fields:
+      - *field_name
+      - *field_displayName
+      - *field_description
+      - {name: providerName, type: string, label: Fournisseur}
+      - {name: resourceType, type: string, label: Type de ressource}
+      - *field_status
+      - {name: runnableItem, type: object, label: Exécutable}
+      - {name: formDefinition, type: object, label: Formulaire}
+    filters: [resourceType, status, providerName]
+
+  - id: vro_action
+    name: Actions vRO
+    fields:
+      - *field_name
+      - {name: module, type: string, label: Module}
+      - {name: fqn, type: string, label: Nom complet}
+      - *field_version
+      - *field_description
+      - {name: script, type: string, label: Script}
+      - {name: bundleHasContent, type: boolean, label: Bundle}
+      - {name: runtimeTimeout, type: number, label: Délai d’exécution}
+      - {name: runtimeMemoryLimit, type: number, label: Limite mémoire}
+    filters: [module]
+
+  - id: vro_category
+    name: Catégories vRO
+    fields:
+      - *field_name
+      - *field_type
+      - {name: path, type: string, label: Chemin}
+    filters: [type]
+
+  - id: vro_configuration
+    name: Éléments de configuration vRO
+    fields:
+      - *field_name
+      - *field_version
+      - *field_description
+      - {name: attributes, type: array, label: Attributs}
+
+  - id: workflow_execution
+    name: Exécutions de workflows
+    fields:
+      - {name: name, type: string, label: Workflow}
+      - {name: state, type: string, label: État}
+      - {name: businessState, type: string, label: État métier}
+      - {name: workflowId, type: string, label: Identifiant du workflow}
+      - {name: startedBy, type: string, label: Lancé par}
+      - {name: startDate, type: datetime, label: Début}
+      - {name: endDate, type: datetime, label: Fin}
+      - {name: contentException, type: string, label: Exception}
+    filters: [state]
+    created_field: startDate
+    relations:
+      - {name: statistics, object_type: workflow_statistic, field: r.id}
+
+  - id: event_log
+    name: Journaux d’événements IaaS
+    fields:
+      - {name: eventLogType, type: string, label: Type}
+      - *field_description
+      - {name: owner, type: string, label: Propriétaire}
+      - *field_updatedAt
+    filters: [eventLogType]
+    updated_field: updatedAt
+
+  - id: request_tracker
+    name: Suivi des requêtes IaaS
+    fields:
+      - *field_name
+      - *field_status
+      - {name: progress, type: number, label: Progression}
+      - {name: message, type: string, label: Message}
+      - {name: deploymentId, type: string, label: Déploiement}
+      - *field_resources
+    filters: [status]
+
+  - id: cloud_account
+    name: Comptes cloud
+    fields:
+      - *field_name
+      - *field_description
+      - {name: cloudAccountType, type: string, label: Type}
+      - {name: healthy, type: boolean, label: Opérationnel}
+      - {name: enabledRegions, type: array, label: Régions activées}
+      - {name: cloudAccountProperties, type: object, label: Paramètres}
+      - *field_customProperties
+      - &field_tags {name: tags, type: array, label: Tags}
+      - *field_orgId
+      - *field_createdAt
+      - *field_updatedAt
+    filters: [cloudAccountType]
+    created_field: createdAt
+    updated_field: updatedAt
+    relations:
+      - {name: regions, object_type: region, field: cloudAccountId}
+      - {name: zones, object_type: zone, field: cloudAccountId}
+      - {name: image_profiles, object_type: image_profile, field: cloudAccountId}
+      - {name: network_profiles, object_type: network_profile, field: cloudAccountId}
+      - {name: storage_profiles, object_type: storage_profile, field: cloudAccountId}
+      - {name: flavor_profiles, object_type: flavor_profile, field: cloudAccountId}
+
+  - id: region
+    name: Régions
+    fields:
+      - *field_name
+      - &field_externalRegionId {name: externalRegionId, type: string, label: Région externe}
+      - &field_cloudAccountId {name: cloudAccountId, type: string, label: Compte cloud}
+      - *field_orgId
+      - *field_updatedAt
+    filters: [externalRegionId]
+    updated_field: updatedAt
+
+  - id: zone
+    name: Zones
+    fields:
+      - *field_name
+      - *field_description
+      - *field_externalRegionId
+      - *field_cloudAccountId
+      - {name: placementPolicy, type: string, label: Politique de placement}
+      - *field_tags
+      - {name: tagsToMatch, type: array, label: Tags de sélection}
+      - *field_customProperties
+      - *field_orgId
+      - *field_updatedAt
+    filters: [placementPolicy]
+    updated_field: updatedAt
+
+  - id: integration
+    name: Intégrations
+    fields:
+      - *field_name
+      - *field_description
+      - {name: integrationType, type: string, label: Type}
+      - {name: integrationProperties, type: object, label: Paramètres}
+      - *field_customProperties
+      - *field_orgId
+      - *field_createdAt
+      - *field_updatedAt
+    filters: [integrationType]
+    created_field: createdAt
+    updated_field: updatedAt
+
+  - id: image_profile
+    name: Profils d’image
+    fields:
+      - *field_name
+      - *field_description
+      - *field_externalRegionId
+      - *field_cloudAccountId
+      - {name: imageMappings, type: object, label: Images}
+      - *field_orgId
+      - *field_createdAt
+      - *field_updatedAt
+    filters: [externalRegionId]
+    created_field: createdAt
+    updated_field: updatedAt
+
+  - id: network_profile
+    name: Profils réseau
+    fields:
+      - *field_name
+      - *field_description
+      - *field_externalRegionId
+      - *field_cloudAccountId
+      - {name: isolationType, type: string, label: Isolation}
+      - *field_customProperties
+      - *field_tags
+      - *field_orgId
+      - *field_createdAt
+      - *field_updatedAt
+    filters: [isolationType]
+    created_field: createdAt
+    updated_field: updatedAt
+
+  - id: storage_profile
+    name: Profils de stockage
+    fields:
+      - *field_name
+      - *field_description
+      - *field_externalRegionId
+      - *field_cloudAccountId
+      - {name: defaultItem, type: boolean, label: Par défaut}
+      - {name: priority, type: number, label: Priorité}
+      - {name: storageFilterType, type: string, label: Sélection}
+      - {name: diskProperties, type: object, label: Propriétés des disques}
+      - *field_tags
+      - {name: tagsToMatch, type: array, label: Tags de sélection}
+      - {name: computeHostId, type: string, label: Hôte de calcul}
+      - *field_orgId
+      - *field_createdAt
+      - *field_updatedAt
+    filters: [storageFilterType]
+    created_field: createdAt
+    updated_field: updatedAt
+
+  - id: flavor_profile
+    name: Profils de gabarit
+    fields:
+      - *field_name
+      - *field_description
+      - *field_externalRegionId
+      - *field_cloudAccountId
+      - {name: flavorMappings, type: object, label: Gabarits}
+      - *field_orgId
+      - *field_createdAt
+      - *field_updatedAt
+    filters: [externalRegionId]
+    created_field: createdAt
+    updated_field: updatedAt
+
+  - id: network_ip_range
+    name: Plages d’adresses IP
+    fields:
+      - *field_name
+      - *field_description
+      - {name: ipVersion, type: string, label: Version IP}
+      - {name: startIPAddress, type: string, label: Première adresse}
+      - {name: endIPAddress, type: string, label: Dernière adresse}
+      - {name: totalNumberOfIPs, type: number, label: Adresses}
+      - {name: numberOfAvailableIPs, type: number, label: Disponibles}
+      - {name: numberOfAllocatedIPs, type: number, label: Allouées}
+      - {name: numberOfUserAllocatedIPs, type: number, label: Allouées par un utilisateur}
+      - {name: numberOfSystemAllocatedIPs, type: number, label: Allouées par le système}
+      - {name: numberOfReleasedIPs, type: number, label: Libérées}
+      - *field_orgId
+      - *field_createdAt
+      - *field_updatedAt
+    filters: [ipVersion]
+    created_field: createdAt
+    updated_field: updatedAt
+
+  - id: network_domain
+    name: Domaines réseau
+    fields:
+      - *field_name
+      - &field_externalId {name: externalId, type: string, label: Identifiant externe}
+      - *field_externalRegionId
+      - &field_cloudAccountIds {name: cloudAccountIds, type: array, label: Comptes cloud}
+      - *field_customProperties
+      - *field_orgId
+      - *field_createdAt
+      - *field_updatedAt
+    filters: [externalRegionId]
+    created_field: createdAt
+    updated_field: updatedAt
+
+  - id: network
+    name: Réseaux
+    fields:
+      - *field_name
+      - *field_description
+      - *field_externalId
+      - *field_externalRegionId
+      - *field_cloudAccountIds
+      - {name: cidr, type: string, label: CIDR}
+      - *field_tags
+      - *field_customProperties
+      - *field_orgId
+      - *field_updatedAt
+    filters: [externalRegionId]
+    updated_field: updatedAt
+
+  - id: security_group
+    name: Groupes de sécurité
+    fields:
+      - *field_name
+      - *field_description
+      - *field_externalId
+      - *field_externalRegionId
+      - *field_cloudAccountIds
+      - {name: rules, type: array, label: Règles}
+      - *field_tags
+      - *field_orgId
+      - *field_createdAt
+      - *field_updatedAt
+    filters: [externalRegionId]
+    created_field: createdAt
+    updated_field: updatedAt
+
+  - id: naming
+    name: Règles de nommage
+    fields:
+      - *field_name
+      - *field_description
+      - {name: projects, type: array, label: Projets}
+      - {name: templates, type: array, label: Modèles}
+      - *field_orgId
+
+  - id: vro_package
+    name: Packages vRO
+    fields:
+      - *field_name
+      - {name: workflows, type: array, label: Workflows}
+      - {name: actions, type: array, label: Actions}
+      - {name: configurations, type: array, label: Éléments de configuration}
+      - *field_resources
+      - {name: environments, type: array, label: Environnements}
+
+  - id: vro_resource
+    name: Ressources vRO
+    fields:
+      - *field_name
+      - *field_description
+      - *field_version
+      - {name: status, type: number, label: Statut}
+
+  - id: vro_task
+    name: Tâches planifiées vRO
+    fields:
+      - *field_name
+      - {name: state, type: string, label: État}
+      - {name: user, type: string, label: Utilisateur}
+      - {name: workflow, type: object, label: Workflow}
+      - {name: formInputs, type: array, label: Entrées}
+    filters: [state]
+
+  - id: workflow_statistic
+    name: Statistiques d’exécution des workflows
+    fields:
+      - {name: totalTime, type: number, label: Durée totale (ms), source: r.total-time}
+      - {name: userTime, type: number, label: Temps utilisateur (ms), source: r.token-User}
+      - {name: systemTime, type: number, label: Temps système (ms), source: r.token-system}
+      - {name: waitTime, type: number, label: Temps d’attente (ms), source: r.token-wait}
+      - {name: blockedTime, type: number, label: Temps bloqué (ms), source: r.token-blocked}
+      - {name: transitions, type: number, label: Transitions, source: r.number-of-transitions}
+      - {name: totalTransitions, type: number, label: Transitions (sous-workflows inclus), source: r.total-number-of-transitions}
+      - {name: tokenSize, type: number, label: Taille du jeton, source: r.token-size}
+      - {name: activities, type: array, label: Temps par étape, source: r.activities}
+    relations:
+      - {name: execution, object_type: workflow_execution, field: id}
+
+  - id: catalog_form
+    name: Formulaires de demande
+    fields:
+      - *field_name
+      - {name: sourceType, type: string, label: Type de source}
+      - *field_status
+      - {name: type, type: string, label: Type de formulaire}
+      - {name: formFormat, type: string, label: Format}
+      - {name: catalogItemId, type: string, label: Élément du catalogue}
+      - {name: providerRef, type: string, label: Workflow source}
+      - {name: styles, type: string, label: Styles}
+      - {name: form, type: string, label: Contenu du formulaire}
+    filters: [sourceType, status]

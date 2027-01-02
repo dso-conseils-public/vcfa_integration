@@ -1,0 +1,70 @@
+OAP SOURCE AVAILABLE LICENSE 1.0
+
+Date de version : 2 janvier 2027
+Titulaire : DSO Conseils
+Copyright : 2024 DSO Conseils. Tous droits réservés.
+Contact : daniel.soares@dso-conseils.fr
+Auteur initial : Daniel Soares
+
+Produit concerné
+
+La présente licence porte sur OAP et les applications suivantes, ainsi que sur leurs codes sources, binaires, images Docker, charts Helm, packages, documentation et mises à jour explicitement désignés comme tels par le Titulaire :
+
+Application   Fonction                  Signification du nom
+OAP-LEDGER    Inventaire                Registre
+OAP-MANDATE   Exécution des workflows   Mandat
+OAP-POLICY    Gestion du RBAC           Politique d’accès
+OAP-MIMIC     Simulateur                Imitation du comportement réel
+
+1. Acceptation
+
+La présente licence s’applique à toute personne morale qui installe, exécute, reproduit ou modifie OAP, ci-après le Licencié. Par cette utilisation, le Licencié accepte la licence et confirme que la personne qui l’accepte est habilitée à engager son organisation. À défaut d’acceptation, OAP ne doit pas être installé ni utilisé.
+
+2. Droits autorisés
+
+Sous réserve du respect de la présente licence, le Titulaire concède au Licencié un droit personnel, non exclusif, non cessible et non sous-licenciable :
+• de consulter et étudier le code source ;
+• d’installer et exécuter OAP ;
+• de le reproduire en interne pour ses tests, sauvegardes et besoins propres ;
+• de le modifier en interne ;
+• de l’utiliser en développement, test et production pour les seuls besoins de son organisation.
+
+Les prestataires peuvent intervenir exclusivement pour le compte du Licencié, sous sa responsabilité et sous un contrat écrit imposant au minimum la confidentialité et l’interdiction de réutilisation pour leurs propres besoins ou ceux d’un tiers.
+
+3. Interdictions
+
+Sans autorisation commerciale écrite et signée par le Titulaire, il est interdit :
+• de vendre, louer, prêter, céder, concéder, sous-licencier ou redistribuer OAP, même gratuitement ;
+• de remettre OAP ou une version modifiée à un client, notamment dans un livrable, une appliance, une machine virtuelle, une image conteneur ou un dépôt Git ;
+• d’intégrer OAP à une offre, un produit, un service ou une prestation destinée à un tiers ;
+• de fournir OAP en SaaS, hébergement managé ou service partagé pour un tiers ;
+• de retirer ou modifier les mentions de titularité, de licence et d’auteur, sous réserve des exceptions impératives ;
+• d’utiliser les noms ou signes distinctifs OAP pour laisser croire à un partenariat non autorisé.
+
+4. Modifications
+
+Les modifications restent soumises aux droits du Titulaire sur OAP initial. La présente licence ne transfère pas automatiquement au Titulaire la propriété des modifications créées par le Licencié. Aucune contribution externe n’est acceptée sans contrat préalable.
+
+5. Composants tiers
+
+Les bibliothèques, images de base, polices et autres composants tiers demeurent régis par leurs propres licences. La présente licence ne modifie pas ces droits et ne dispense pas le Licencié de leurs obligations.
+
+6. Propriété intellectuelle
+
+Le Titulaire conserve l’ensemble des droits de propriété intellectuelle sur OAP. La licence ne transfère aucun droit de propriété, aucune exclusivité et aucun droit sur les marques du Titulaire. Elle ne constitue pas une licence open source.
+
+7. Durée et résiliation
+
+La licence prend effet à son acceptation. Elle peut être résiliée en cas de violation non corrigée dans un délai de trente jours suivant une notification écrite. En cas de redistribution ou d’exploitation pour un tiers en violation des présentes, la résiliation peut être immédiate.
+
+Après résiliation, le Licencié cesse l’utilisation et supprime les copies sous son contrôle, sous réserve des obligations légales et des droits impératifs.
+
+8. Garantie et responsabilité
+
+Dans la mesure permise par le droit applicable, OAP est fourni « en l’état », sans garantie de fonctionnement, d’adéquation à un usage particulier ou d’absence d’erreur. Aucune clause ne limite une responsabilité qui ne pourrait l’être légalement, notamment en cas de dol ou de faute lourde.
+
+9. Droit applicable et versions
+
+La licence est régie par le droit français. Les juridictions compétentes sont déterminées selon les règles de droit commun, sous réserve des règles impératives applicables.
+
+Toute modification pour une organisation déterminée doit faire l’objet d’un accord écrit signé par le Titulaire et cette organisation. Une version ultérieure ne modifie pas rétroactivement les droits déjà valablement concédés.
